@@ -341,6 +341,7 @@ echo ""
 
 SUCCESS_COUNT=0
 FAIL_COUNT=0
+FAILED_REGIONS=""
 declare -a PURCHASE_DETAILS=()
 
 for purchase_data in "${PURCHASE_QUEUE[@]}"; do
@@ -363,6 +364,7 @@ for purchase_data in "${PURCHASE_QUEUE[@]}"; do
     # エラー出力からアカウント固有情報を除去して表示
     echo "$PURCHASE_RESULT" | sed -E 's/[0-9]{12}/[ACCOUNT_ID]/g; s/arn:aws:[^ ]*/[ARN]/g'
     FAIL_COUNT=$((FAIL_COUNT + 1))
+    FAILED_REGIONS="$FAILED_REGIONS $REGION"
     PURCHASE_DETAILS+=("失敗: $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, $DURATION_TEXT")
   fi
 done
@@ -371,6 +373,19 @@ echo ""
 echo -e "${CYAN}購入結果${NC}"
 echo -e "  成功: ${GREEN}$SUCCESS_COUNT${NC}, 失敗: ${RED}$FAIL_COUNT${NC}"
 echo ""
+
+# 失敗と表示されても、通信エラーなどで購入が完了している場合がある（AWS CLI は通信エラー時に自動で再試行する）。
+# 購入 API は同じ呼び出しを 2 回送ると 2 回購入するため、再実行の前に購入済みの RI を確認してもらう
+CHECK_REGIONS=""
+if [ "$FAIL_COUNT" -gt 0 ]; then
+  CHECK_REGIONS=$(echo $FAILED_REGIONS | tr ' ' '\n' | sort -u | tr '\n' ' ')
+  echo -e "${YELLOW}⚠ 失敗と表示された行でも、通信エラーなどで購入自体は完了している場合があります。${NC}"
+  echo -e "${YELLOW}  同じ行をもう一度実行すると二重に購入されるおそれがあるため、再実行の前に、購入済みの RI を次のコマンドで確認してください。${NC}"
+  for r in $CHECK_REGIONS; do
+    echo "    aws rds describe-reserved-db-instances --region $r"
+  done
+  echo ""
+fi
 
 # 結果ファイル（アカウントIDを含む）は作成時点から本人のみ読み書き可能にする
 umask 077
@@ -392,6 +407,11 @@ RESULT_FILE="ri_purchase_result_$(TZ=Asia/Tokyo date +%Y%m%d_%H%M%S).txt"
   echo ""
   echo "検証結果:"
   for result in "${RESULTS[@]}"; do echo "  $result"; done
+  if [ "$FAIL_COUNT" -gt 0 ]; then
+    echo ""
+    echo "注意: 失敗と表示された行でも、購入が完了している場合があります。再実行の前に次を確認してください（同じ行を再実行すると二重に購入されます）:"
+    for r in $CHECK_REGIONS; do echo "  aws rds describe-reserved-db-instances --region $r"; done
+  fi
 } > "$RESULT_FILE"
 chmod 600 "$RESULT_FILE"
 
