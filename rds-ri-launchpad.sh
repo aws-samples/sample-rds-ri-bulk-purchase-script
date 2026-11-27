@@ -157,6 +157,9 @@ SKIP_COUNT=0
 BLANK_COUNT=0
 COMMENT_COUNT=0
 HEADER_SKIPPED=false
+# 重複行の検出用（macOS の bash 3.2 でも動くよう連想配列は使わない）
+SEEN_KEYS=$'\n'
+DUP_COUNT=0
 declare -a PURCHASE_QUEUE=()
 declare -a RESULTS=()
 
@@ -298,6 +301,15 @@ while IFS=',' read -r REGION DB_TYPE DB_INSTANCE_CLASS ENGINE MULTI_AZ_INPUT QUA
     [ "$RUNNING_COUNT" -lt "$QUANTITY" ] && echo -e "  ${YELLOW}⚠ 購入数量($QUANTITY)が稼働数($RUNNING_COUNT)を超過${NC}"
   fi
 
+  # 重複行の警告（処理は続ける）。購入キューに入れる行だけを数える（Offering が見つからず外れた行は数えない）。同じ条件の行は、その数だけ購入される
+  DUP_KEY="$REGION|$DB_TYPE|$DB_INSTANCE_CLASS|$ENGINE|$MULTI_AZ_BOOL|$DURATION_YEARS|$PAYMENT_OPTION"
+  case "$SEEN_KEYS" in
+    *$'\n'"$DUP_KEY"$'\n'*)
+      DUP_COUNT=$((DUP_COUNT + 1))
+      echo -e "  ${YELLOW}⚠ 同じ条件の行が既にあります（二重購入になります）${NC}" ;;
+  esac
+  SEEN_KEYS="$SEEN_KEYS$DUP_KEY"$'\n'
+
   PURCHASE_QUEUE+=("$LINE_NUM|$REGION|$DB_TYPE|$DB_INSTANCE_CLASS|$ENGINE|$QUANTITY|${DURATION_YEARS}年|$OFFERING_ID")
   RESULTS+=("行 $LINE_NUM: READY - $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, ${DURATION_YEARS}年, Offering: $OFFERING_ID")
 
@@ -311,6 +323,7 @@ echo ""
 echo -e "${CYAN}検証結果${NC}"
 echo "  総行数: $TOTAL_LINES (データ: $DATA_LINES, 空白: $BLANK_COUNT, コメント: $COMMENT_COUNT)"
 echo -e "  購入可能: ${GREEN}$READY_COUNT${NC}, スキップ: ${YELLOW}$SKIP_COUNT${NC}"
+[ "$DUP_COUNT" -gt 0 ] && echo -e "  ${YELLOW}重なっている行: ${DUP_COUNT}件（同じ条件の 2 行目以降）${NC}"
 echo ""
 
 for result in "${RESULTS[@]}"; do
@@ -332,6 +345,9 @@ if [ "$CURRENT_DATE" != "0401" ] || [ "$CURRENT_HOUR" != "09" ]; then
   echo ""
 fi
 
+if [ "$DUP_COUNT" -gt 0 ]; then
+  echo -e "${YELLOW}⚠ 同じ条件で重なっている行が ${DUP_COUNT} 件あります（2 行目以降）。このまま続行すると二重に購入されます${NC}"
+fi
 read -t 60 -p "購入を実行しますか？ (yes/no): " FINAL_CONFIRM || true
 [ "${FINAL_CONFIRM:-}" != "yes" ] && echo -e "${CYAN}キャンセルしました${NC}" && exit 0
 
