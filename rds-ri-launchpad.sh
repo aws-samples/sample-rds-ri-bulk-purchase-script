@@ -350,7 +350,9 @@ for purchase_data in "${PURCHASE_QUEUE[@]}"; do
   echo -e "${CYAN}[行 $LINE_NUM]${NC} 購入中: $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, $DURATION_TEXT"
 
   # set -e との競合を回避するため if 文で直接コマンドの成否を判定
-  if PURCHASE_RESULT=$(aws rds purchase-reserved-db-instances-offering \
+  # 購入 API は同じ呼び出しを 2 回送ると 2 回購入する。AWS CLI は通信エラー時に自動で再試行するため、
+  # 1 回目が成立していても 2 回目以降が別の購入になるおそれがある。購入の呼び出しだけ自動再試行を無効にする
+  if PURCHASE_RESULT=$(AWS_MAX_ATTEMPTS=1 aws rds purchase-reserved-db-instances-offering \
     --region "${REGION}" \
     --reserved-db-instances-offering-id "${OFFERING_ID}" \
     --db-instance-count "${QUANTITY}" \
@@ -374,8 +376,9 @@ echo -e "${CYAN}購入結果${NC}"
 echo -e "  成功: ${GREEN}$SUCCESS_COUNT${NC}, 失敗: ${RED}$FAIL_COUNT${NC}"
 echo ""
 
-# 失敗と表示されても、通信エラーなどで購入が完了している場合がある（AWS CLI は通信エラー時に自動で再試行する）。
-# 購入 API は同じ呼び出しを 2 回送ると 2 回購入するため、再実行の前に購入済みの RI を確認してもらう
+# 自動再試行は購入の呼び出しで無効にしているが、応答が返る前に通信が切れた場合などは、
+# 購入が成立していても「失敗」と表示される。購入 API は同じ呼び出しを 2 回送ると 2 回購入するため、
+# 再実行の前に購入済みの RI を確認してもらう
 CHECK_REGIONS=""
 if [ "$FAIL_COUNT" -gt 0 ]; then
   CHECK_REGIONS=$(echo $FAILED_REGIONS | tr ' ' '\n' | sort -u | tr '\n' ' ')
