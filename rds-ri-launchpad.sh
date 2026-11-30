@@ -141,6 +141,8 @@ echo -e "${YELLOW}サンプルスクリプト - 使用は自己責任でお願�
 
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 EXECUTION_TIME=$(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M:%S')
+# RI ID に入れる年月（JST）。同じ CSV を同じ月に再実行したとき、購入済みの行は同じ RI ID になり、購入されない
+ID_MONTH=$(TZ=Asia/Tokyo date '+%Y%m')
 
 echo -e "${CYAN}RDS/Aurora RI 購入スクリプト v3.8${NC}"
 echo -e "アカウント: ${GREEN}${ACCOUNT_ID}${NC}"
@@ -160,6 +162,8 @@ HEADER_SKIPPED=false
 # 重複行の検出用（macOS の bash 3.2 でも動くよう連想配列は使わない）
 SEEN_KEYS=$'\n'
 DUP_COUNT=0
+# RI ID の採番用（行の内容ごとに、何回目に出てきたかを数える）
+SEEN_ID_KEYS=""
 declare -a PURCHASE_QUEUE=()
 declare -a RESULTS=()
 
@@ -310,8 +314,17 @@ while IFS=',' read -r REGION DB_TYPE DB_INSTANCE_CLASS ENGINE MULTI_AZ_INPUT QUA
   esac
   SEEN_KEYS="$SEEN_KEYS$DUP_KEY"$'\n'
 
-  PURCHASE_QUEUE+=("$LINE_NUM|$REGION|$DB_TYPE|$DB_INSTANCE_CLASS|$ENGINE|$QUANTITY|${DURATION_YEARS}年|$OFFERING_ID")
-  RESULTS+=("行 $LINE_NUM: READY - $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, ${DURATION_YEARS}年, Offering: $OFFERING_ID")
+  # RI ID（--reserved-db-instance-id）: 年月・行の内容（数量を含む）・同じ内容の何行目か から決める。
+  # 同じ ID の購入は ReservedDBInstanceAlreadyExists で拒否されるため、AWS CLI の自動再試行や、
+  # 同じ CSV の同じ月の再実行で、同じ行が二重に購入されない。RDS は ID を小文字で保存するため小文字で作る
+  ID_KEY="$DUP_KEY|$QUANTITY"
+  ID_SEQ=$(( $(printf '%s' "$SEEN_ID_KEYS" | grep -cxF -- "$ID_KEY" || true) + 1 ))
+  SEEN_ID_KEYS="$SEEN_ID_KEYS$ID_KEY"$'\n'
+  ID_HASH=$(printf '%s' "$ID_KEY" | tr '[:upper:]' '[:lower:]' | cksum | cut -d' ' -f1)
+  RI_ID="rdsri-${ID_MONTH}-${ID_HASH}-${ID_SEQ}"
+
+  PURCHASE_QUEUE+=("$LINE_NUM|$REGION|$DB_TYPE|$DB_INSTANCE_CLASS|$ENGINE|$QUANTITY|${DURATION_YEARS}年|$OFFERING_ID|$RI_ID")
+  RESULTS+=("行 $LINE_NUM: READY - $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, ${DURATION_YEARS}年, Offering: $OFFERING_ID, RI ID: $RI_ID")
 
 done < <(tr -d '\r' < "$INPUT_FILE")
 
@@ -357,49 +370,57 @@ echo ""
 
 SUCCESS_COUNT=0
 FAIL_COUNT=0
+ALREADY_COUNT=0
 FAILED_REGIONS=""
 declare -a PURCHASE_DETAILS=()
 
 for purchase_data in "${PURCHASE_QUEUE[@]}"; do
-  IFS='|' read -r LINE_NUM REGION DB_TYPE DB_INSTANCE_CLASS ENGINE QUANTITY DURATION_TEXT OFFERING_ID <<< "$purchase_data"
+  IFS='|' read -r LINE_NUM REGION DB_TYPE DB_INSTANCE_CLASS ENGINE QUANTITY DURATION_TEXT OFFERING_ID RI_ID <<< "$purchase_data"
 
   echo -e "${CYAN}[行 $LINE_NUM]${NC} 購入中: $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, $DURATION_TEXT"
 
   # set -e との競合を回避するため if 文で直接コマンドの成否を判定
-  # 購入 API は同じ呼び出しを 2 回送ると 2 回購入する。AWS CLI は通信エラー時に自動で再試行するため、
-  # 1 回目が成立していても 2 回目以降が別の購入になるおそれがある。購入の呼び出しだけ自動再試行を無効にする
-  if PURCHASE_RESULT=$(AWS_MAX_ATTEMPTS=1 aws rds purchase-reserved-db-instances-offering \
+  # RI ID を指定するため、AWS CLI が通信エラーなどで自動再試行しても、2 回目以降は
+  # ReservedDBInstanceAlreadyExists で拒否され、二重に購入されない
+  if PURCHASE_RESULT=$(aws rds purchase-reserved-db-instances-offering \
     --region "${REGION}" \
     --reserved-db-instances-offering-id "${OFFERING_ID}" \
     --db-instance-count "${QUANTITY}" \
+    --reserved-db-instance-id "${RI_ID}" \
     --output json 2>&1); then
     RESERVED_ID=$(echo "$PURCHASE_RESULT" | jq -r '.ReservedDBInstance.ReservedDBInstanceId')
     echo -e "${GREEN}[行 $LINE_NUM] ✓ 成功: $RESERVED_ID${NC}"
     SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
     PURCHASE_DETAILS+=("成功: $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, $DURATION_TEXT, RI ID: $RESERVED_ID")
+  elif echo "$PURCHASE_RESULT" | grep -q 'ReservedDBInstanceAlreadyExists'; then
+    # 同じ RI ID の RI がすでにある（この行は購入済み）。購入はされない
+    echo -e "${YELLOW}[行 $LINE_NUM] ⊘ 購入済み: ${RI_ID}（同じ RI ID の RI がすでにあるため購入しませんでした）${NC}"
+    ALREADY_COUNT=$((ALREADY_COUNT + 1))
+    PURCHASE_DETAILS+=("購入済み: $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, $DURATION_TEXT, RI ID: $RI_ID")
   else
     echo -e "${RED}[行 $LINE_NUM] ✗ 失敗${NC}"
     # エラー出力からアカウント固有情報を除去して表示
     echo "$PURCHASE_RESULT" | sed -E 's/[0-9]{12}/[ACCOUNT_ID]/g; s/arn:aws:[^ ]*/[ARN]/g'
     FAIL_COUNT=$((FAIL_COUNT + 1))
     FAILED_REGIONS="$FAILED_REGIONS $REGION"
-    PURCHASE_DETAILS+=("失敗: $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, $DURATION_TEXT")
+    PURCHASE_DETAILS+=("失敗: $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, $DURATION_TEXT, RI ID: $RI_ID")
   fi
 done
 
 echo ""
 echo -e "${CYAN}購入結果${NC}"
-echo -e "  成功: ${GREEN}$SUCCESS_COUNT${NC}, 失敗: ${RED}$FAIL_COUNT${NC}"
+echo -e "  成功: ${GREEN}$SUCCESS_COUNT${NC}, 購入済み: ${YELLOW}$ALREADY_COUNT${NC}, 失敗: ${RED}$FAIL_COUNT${NC}"
 echo ""
 
-# 自動再試行は購入の呼び出しで無効にしているが、応答が返る前に通信が切れた場合などは、
-# 購入が成立していても「失敗」と表示される。購入 API は同じ呼び出しを 2 回送ると 2 回購入するため、
-# 再実行の前に購入済みの RI を確認してもらう
+# 応答が返る前に通信が切れた場合などは、購入が成立していても「失敗」と表示される。
+# 同じ CSV を同じ月（JST）に再実行すれば、購入済みの行は RI ID が同じため拒否されるが、
+# 月をまたいだ場合や CSV の行を書き換えた場合は RI ID が変わるため、購入済みの RI を確認してもらう
 CHECK_REGIONS=""
 if [ "$FAIL_COUNT" -gt 0 ]; then
   CHECK_REGIONS=$(echo $FAILED_REGIONS | tr ' ' '\n' | sort -u | tr '\n' ' ')
   echo -e "${YELLOW}⚠ 失敗と表示された行でも、通信エラーなどで購入自体は完了している場合があります。${NC}"
-  echo -e "${YELLOW}  同じ行をもう一度実行すると二重に購入されるおそれがあるため、再実行の前に、購入済みの RI を次のコマンドで確認してください。${NC}"
+  echo -e "${YELLOW}  同じ CSV を同じ月（JST）にそのまま再実行すれば、購入済みの行は RI ID が同じため購入されず「購入済み」と表示されます。${NC}"
+  echo -e "${YELLOW}  月をまたぐ場合や CSV の行を書き換える場合は RI ID が変わるため、再実行の前に購入済みの RI を次のコマンドで確認してください。${NC}"
   for r in $CHECK_REGIONS; do
     echo "    aws rds describe-reserved-db-instances --region $r"
   done
@@ -418,6 +439,7 @@ RESULT_FILE="ri_purchase_result_$(TZ=Asia/Tokyo date +%Y%m%d_%H%M%S).txt"
   echo ""
   echo "結果サマリー:"
   echo "  成功: ${SUCCESS_COUNT}件"
+  echo "  購入済み: ${ALREADY_COUNT}件"
   echo "  失敗: ${FAIL_COUNT}件"
   echo "  スキップ: ${SKIP_COUNT}件"
   echo ""
@@ -428,7 +450,7 @@ RESULT_FILE="ri_purchase_result_$(TZ=Asia/Tokyo date +%Y%m%d_%H%M%S).txt"
   for result in "${RESULTS[@]}"; do echo "  $result"; done
   if [ "$FAIL_COUNT" -gt 0 ]; then
     echo ""
-    echo "注意: 失敗と表示された行でも、購入が完了している場合があります。再実行の前に次を確認してください（同じ行を再実行すると二重に購入されます）:"
+    echo "注意: 失敗と表示された行でも、購入が完了している場合があります。同じ CSV を同じ月（JST）に再実行すれば、購入済みの行は RI ID が同じため購入されません。月をまたぐ場合や CSV の行を書き換える場合は、再実行の前に次を確認してください:"
     for r in $CHECK_REGIONS; do echo "  aws rds describe-reserved-db-instances --region $r"; done
   fi
 } > "$RESULT_FILE"
@@ -438,6 +460,8 @@ echo -e "${GREEN}✓ 結果ファイル: $RESULT_FILE${NC}"
 
 if [ "$SUCCESS_COUNT" -gt 0 ]; then
   echo -e "${GREEN}✓ Reserved Instance購入が完了しました${NC}"
+elif [ "$ALREADY_COUNT" -gt 0 ] && [ "$FAIL_COUNT" -eq 0 ]; then
+  echo -e "${YELLOW}⊘ すべての行が購入済みでした（新たな購入はありません）${NC}"
 else
   echo -e "${RED}✗ すべての購入が失敗しました${NC}"
   exit 1
