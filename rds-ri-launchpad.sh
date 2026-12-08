@@ -2,7 +2,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 
-# RDS/Aurora Reserved Instance 一括購入スクリプト v3.8 (Security Reviewed)
+# RDS/Aurora Reserved Instance 一括購入スクリプト v3.9 (Security Reviewed)
 
 set -euo pipefail
 
@@ -144,7 +144,7 @@ EXECUTION_TIME=$(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M:%S')
 # RI ID に入れる年月（JST）。同じ CSV を同じ月に再実行したとき、購入済みの行は同じ RI ID になり、購入されない
 ID_MONTH=$(TZ=Asia/Tokyo date '+%Y%m')
 
-echo -e "${CYAN}RDS/Aurora RI 購入スクリプト v3.8${NC}"
+echo -e "${CYAN}RDS/Aurora RI 購入スクリプト v3.9${NC}"
 echo -e "アカウント: ${GREEN}${ACCOUNT_ID}${NC}"
 echo -e "入力: ${GREEN}${INPUT_FILE}${NC}"
 if [ "$DRY_RUN" = true ]; then
