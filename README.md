@@ -14,10 +14,11 @@ AWS CloudShell で RDS/Aurora の Reserved Instance を確認、一括購入す�
 
 CSV形式で購入情報を記載します。
 
-csv
+```csv
 region,db_type,instance_class,engine,multi_az,quantity,duration,payment_option
 ap-northeast-1,RDS,db.t3.medium,mysql,yes,2,1,No Upfront
 ap-northeast-1,Aurora,db.r5.large,aurora-mysql,no,3,3,No Upfront
+```
 
 **フィールド説明:**
 - `region`: ap-northeast-1 または ap-northeast-3 のみ
@@ -34,17 +35,24 @@ ap-northeast-1,Aurora,db.r5.large,aurora-mysql,no,3,3,No Upfront
 - `duration`: 1 または 3（年）
 - `payment_option`: No Upfront のみ
 
+**CSV 作成時の注意:**
+- 同じ条件の行を、うっかり重ねないでください。重ねた行はすべて購入されます。同じ条件の行があると、検証時に警告が表示され（結果に「重なっている行」の件数も表示されます。同じ条件の 2 行目以降の数です）、購入前の最終確認の直前にもう一度警告が表示されますが、そのまま購入を続けられます。1 行の上限（50 台）を超える台数を買うときは、あえて数量を分けて記載し（例: 50 台と 30 台）、警告が出ても意図どおりであることを確認して続けてください
+- すでに持っている RI を、CSV を作る前に確認してください。本スクリプトが比べるのは稼働中のインスタンス数だけで、有効期限が残っている RI の数は見ません。去年購入した RI がまだ有効でも、買いすぎの警告は表示されません（確認例: `aws rds describe-reserved-db-instances --region <リージョン>`）
+- 購入に「失敗」と表示された行は、同じ CSV のまま同じ月（日本時間）に再実行してください。購入済みの行は購入されません（[一部の購入が失敗した場合](#一部の購入が失敗した場合)を参照）
+
 ### 2. 検証実行（デフォルト）
 
-bash
+```bash
 ./rds-ri-launchpad.sh input.csv
+```
 
 購入は実行されず、検証のみ行われます。
 
 ### 3. 実際の購入
 
-bash
+```bash
 ./rds-ri-launchpad.sh --purchase input.csv
+```
 
 **推奨実行時刻:** 4月1日 09:00-09:59（JST）
 
@@ -52,8 +60,9 @@ bash
 
 実行後、`ri_purchase_result_YYYYMMDD_HHMMSS.txt` が生成されます。
 
-bash
+```bash
 cat ri_purchase_result_*.txt
+```
 
 ## 制限事項
 
@@ -67,6 +76,8 @@ cat ri_purchase_result_*.txt
 - パストラバーサル対策
 - インスタンスクラス形式検証
 - エンジン名ホワイトリスト検証
+- 同じ条件の行（重複行）の警告
+- 行ごとの RI ID 指定による二重購入の防止（[RI ID について](#ri-id-について)を参照）
 - 結果ファイルのパーミッション制限（600）
 - 購入エラー出力からのアカウント固有情報の除去
 
@@ -112,7 +123,27 @@ cat ri_purchase_result_*.txt
 
 ### 一部の購入が失敗した場合
 - 結果ファイル（`ri_purchase_result_*.txt`）で失敗した行を確認してください
-- 失敗した行のみを記載した新しいCSVファイルを作成し、再実行することで手動リトライが可能です
+- 「失敗」と表示された行でも、通信エラーなどで購入自体は完了している場合があります
+- **同じ CSV ファイルを、書き換えずに同じ月（日本時間）に再実行してください。** 購入済みの行は RI ID が同じため購入されず「購入済み」と表示され、まだ購入されていない行だけが購入されます
+- 月をまたいで再実行する場合や、CSV の行を書き換える（失敗した行だけの CSV を作るなど）場合は RI ID が変わり、購入済みかどうかを判定できません。**再実行の前に、失敗した行のリージョンで `aws rds describe-reserved-db-instances --region <リージョン>` を実行し、購入済みでないことを確認してください**
+
+### RI ID について
+- 購入する行ごとに RI ID（`--reserved-db-instance-id`）を指定します。形式は `rdsri-<年月（日本時間）>-<行の内容から作る数字>-<同じ内容の何行目か>` です（例: `rdsri-202704-4135314183-1`）。検証結果と結果ファイルに表示されます
+- 同じ RI ID の RI がすでにあると、購入 API は `ReservedDBInstanceAlreadyExists` を返して購入しません。このため、AWS CLI が通信エラーなどで自動再試行しても、同じ行が二重に購入されることはありません
+- 行の内容（リージョン、種別、インスタンスクラス、エンジン、Multi-AZ、数量、期間、支払い方法）がまったく同じ行は、2 行目以降も別の RI ID（末尾が -2、-3 …）になり、それぞれ購入されます
+- 年月が RI ID に入るため、翌月以降に同じ CSV で購入する場合（翌年の更新購入など）は、新しい RI ID で購入されます
+
+### 同じ月に追加で購入する場合
+RI ID は CSV の行の内容（条件と数量）と年月から作ります。ファイル名は使わないため、**ファイル名を変えたり別の CSV にしたりしても、行の内容が同じなら RI ID は同じです**。
+
+| 同じ月（日本時間）に追加で実行する行 | 結果 |
+|---|---|
+| 条件（リージョン、種別、インスタンスクラス、エンジン、Multi-AZ、期間、支払い方法）が1つでも違う | 新しい RI ID になり、購入されます |
+| 条件は同じで、数量が違う（例: 前回は2台、今回は1台） | 新しい RI ID になり、購入されます |
+| 条件も数量も、購入済みの行と同じ | 同じ RI ID になり、「購入済み」と表示されて購入されません（別の CSV でも同じです） |
+
+- 条件も数量も同じ RI を同じ月に追加で購入する場合は、購入済みの行と数量を変えて書いてください（例: 購入済みが数量2の1行で、2台追加するなら、数量1の行を2行）。数量が違うため新しい RI ID になり、2行目は末尾の番号（-2）で別の RI ID になるため、それぞれ購入されます。このとき「同じ条件の行が既にあります」と警告が出ますが、意図した購入であればそのまま進めてください
+- 追加で購入する前に、`aws rds describe-reserved-db-instances --region <リージョン>` で購入済みの RI を確認し、二重に購入しないよう注意してください
 
 ### スロットリング・APIエラーが多発する場合
 - 本スクリプトは1回の実行あたり10〜100行程度の入力を想定しています
@@ -122,16 +153,18 @@ cat ri_purchase_result_*.txt
 ### ロックファイルエラー
 CloudShell など flock がある環境では、プロセス終了時にロックが自動で解除されるため対応は不要です。
 flock がない環境（macOS など）で異常終了後にロックが残った場合は、他に実行中のプロセスがないことを確認のうえ削除してください。
-bash
+```bash
 rm -rf ~/.rds_ri_purchase_lock
+```
 
 ### AWS CLI エラー
-bash
+```bash
 # 認証情報確認
 aws sts get-caller-identity
 
 # RDS API 疎通確認
 aws rds describe-reserved-db-instances-offerings --region ap-northeast-1 --max-records 1
+```
 
 ## 稼働インスタンス数の確認について
 
@@ -139,12 +172,13 @@ aws rds describe-reserved-db-instances-offerings --region ap-northeast-1 --max-r
 
 ## サンプル
 
-bash
+```bash
 # 検証のみ
 ./rds-ri-launchpad.sh sample.csv
 
 # 購入実行
 ./rds-ri-launchpad.sh --purchase sample.csv
+```
 
 ## 注意事項
 
