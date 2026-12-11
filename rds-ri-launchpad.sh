@@ -2,7 +2,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 
-# RDS/Aurora Reserved Instance 一括購入スクリプト v3.9 (Security Reviewed)
+# RDS/Aurora Reserved Instance 一括購入スクリプト v3.10
 
 set -euo pipefail
 
@@ -16,6 +16,18 @@ MAX_DATA_LINES=100
 
 # フィールド前後の空白を除去
 trim() { echo "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+
+# AWS CLI のエラー出力からエラーコード（例: AccessDenied）を取り出す
+aws_error_code() {
+  printf '%s' "$1" | sed -nE 's/.*An error occurred \(([A-Za-z0-9.]+)\).*/\1/p' | head -1
+}
+# 認証・権限のエラーか（このエラーは以降の行でも起きるため、購入を中止する）
+is_auth_error() {
+  case "$1" in
+    ExpiredToken|ExpiredTokenException|AccessDenied|AccessDeniedException|AuthFailure|InvalidClientTokenId|UnrecognizedClientException|SignatureDoesNotMatch|UnauthorizedOperation|UnauthorizedAccess|InvalidSignatureException) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 show_usage() {
   echo "使用方法: $0 [--purchase] <input_file>"
@@ -144,7 +156,7 @@ EXECUTION_TIME=$(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M:%S')
 # RI ID に入れる年月（JST）。同じ CSV を同じ月に再実行したとき、購入済みの行は同じ RI ID になり、購入されない
 ID_MONTH=$(TZ=Asia/Tokyo date '+%Y%m')
 
-echo -e "${CYAN}RDS/Aurora RI 購入スクリプト v3.9${NC}"
+echo -e "${CYAN}RDS/Aurora RI 購入スクリプト v3.10${NC}"
 echo -e "アカウント: ${GREEN}${ACCOUNT_ID}${NC}"
 echo -e "入力: ${GREEN}${INPUT_FILE}${NC}"
 if [ "$DRY_RUN" = true ]; then
@@ -164,6 +176,8 @@ SEEN_KEYS=$'\n'
 DUP_COUNT=0
 # RI ID の採番用（行の内容ごとに、何回目に出てきたかを数える）
 SEEN_ID_KEYS=""
+# 稼働数を確認できなかった行の数（購入は止めず、要約と最終確認の前に表示する）
+INVENTORY_FAIL_COUNT=0
 declare -a PURCHASE_QUEUE=()
 declare -a RESULTS=()
 
@@ -240,7 +254,7 @@ while IFS=',' read -r REGION DB_TYPE DB_INSTANCE_CLASS ENGINE MULTI_AZ_INPUT QUA
     ${MULTI_AZ_FLAG} \
     --duration "${DURATION}" \
     --offering-type "No Upfront" \
-    --query 'ReservedDBInstancesOfferings[].[ReservedDBInstancesOfferingId,FixedPrice,RecurringCharges[0].RecurringChargeAmount,CurrencyCode,ProductDescription]' \
+    --query 'ReservedDBInstancesOfferings[].[ReservedDBInstancesOfferingId,FixedPrice,RecurringCharges,CurrencyCode,ProductDescription,OfferingType,DBInstanceClass,MultiAZ,Duration]' \
     --output json 2>&1) || {
     if echo "$OFFERINGS" | grep -qE 'ExpiredToken|AccessDenied|AuthFailure|InvalidClientTokenId|UnrecognizedClientException|SignatureDoesNotMatch|UnauthorizedOperation'; then
       echo -e "  ${RED}✗ 認証エラーが発生しました。スクリプトを終了します${NC}"
@@ -268,14 +282,39 @@ while IFS=',' read -r REGION DB_TYPE DB_INSTANCE_CLASS ENGINE MULTI_AZ_INPUT QUA
 
   OFFERING_ID=$(echo "$OFFERINGS" | jq -r '.[0][0]')
   FIXED_PRICE=$(echo "$OFFERINGS" | jq -r '.[0][1]')
-  RECURRING_PRICE=$(echo "$OFFERINGS" | jq -r '.[0][2]')
   CURRENCY=$(echo "$OFFERINGS" | jq -r '.[0][3]')
+  # 返ってきた Offering が CSV の行と一致し、No Upfront の価格の要素（前払い 0、時間料金 1 件・Hourly・正の数）が
+  # そろっているかを確かめる。想定と違う行は購入しない（意図しない Offering や料金の欠落を見逃さない）
+  PRICE_CHECK=$(echo "$OFFERINGS" | jq -r --arg cls "$DB_INSTANCE_CLASS" --argjson maz "$MULTI_AZ_BOOL" --argjson dur "$DURATION" '
+    .[0] as $o | $o[1] as $f | ($o[2] // []) as $rc
+    | if $o[5] != "No Upfront" then "ERR:支払いオプションが No Upfront ではありません（\($o[5])）"
+      elif $o[6] != $cls or $o[7] != $maz or $o[8] != $dur then "ERR:クラス・Multi-AZ・期間が CSV の行と一致しません"
+      elif ($f | type) != "number" or $f != 0 then "ERR:前払い額が 0 ではありません"
+      elif ($rc | type) != "array" or ($rc | length) != 1 or $rc[0].RecurringChargeFrequency != "Hourly"
+        or ($rc[0].RecurringChargeAmount | type) != "number" or $rc[0].RecurringChargeAmount <= 0 then "ERR:時間料金（Hourly、正の数）がありません"
+      else "OK:\($rc[0].RecurringChargeAmount)" end' 2>/dev/null || echo "ERR:価格を読み取れません")
+  if [[ "$PRICE_CHECK" != OK:* ]] || [[ ! "$CURRENCY" =~ ^[A-Z]{3}$ ]]; then
+    REASON="${PRICE_CHECK#ERR:}"
+    [[ "$PRICE_CHECK" == OK:* ]] && REASON="通貨が不正です（${CURRENCY}）"
+    echo -e "  ${RED}✗ Offering の内容が想定と違うため、この行は購入しません: ${REASON}${NC}"
+    RESULTS+=("行 $LINE_NUM: SKIP - Offering の内容が想定と違う（${REASON}）")
+    SKIP_COUNT=$((SKIP_COUNT + 1))
+    continue
+  fi
+  RECURRING_PRICE="${PRICE_CHECK#OK:}"
 
   echo -e "  ${GREEN}✓ Offering: $OFFERING_ID [$PRODUCT_DESC] (前払: $FIXED_PRICE $CURRENCY, 時間単価: $RECURRING_PRICE $CURRENCY)${NC}"
 
   # describe-db-instancesのEngine値はライセンスモデルに依存しない（例: oracle-se2はLI/BYOL共通）
   # RI OfferingのCSV engine値（oracle-se2-byol等）からベースエンジン名を抽出して検索する
   SEARCH_ENGINE=$(echo "$ENGINE" | sed 's/-byol$//')
+  # Oracle・SQL Server・Db2 は、ライセンスの形態（LicenseModel）も合わせて数える
+  LICENSE_FILTER=""
+  case "$PRODUCT_DESC" in
+    *"(li)") LICENSE_FILTER=" && LicenseModel==\`license-included\`" ;;
+    *"(byol)") LICENSE_FILTER=" && LicenseModel==\`bring-your-own-license\`" ;;
+    *"(mpl)") LICENSE_FILTER=" && LicenseModel==\`marketplace-license\`" ;;
+  esac
 
   if [ "$DB_TYPE" = "Aurora" ]; then
     # AWS CLI v2のクライアントサイド自動ページネーションにより全件取得される
@@ -284,15 +323,17 @@ while IFS=',' read -r REGION DB_TYPE DB_INSTANCE_CLASS ENGINE MULTI_AZ_INPUT QUA
       --output text 2>&1) || {
       echo -e "  ${YELLOW}⚠ 稼働インスタンス数の取得に失敗しました${NC}"
       RUNNING_COUNT="-"
+      INVENTORY_FAIL_COUNT=$((INVENTORY_FAIL_COUNT + 1))
     }
   else
     # MultiAZ は bool 型。JMESPath のバッククォートは JSON リテラルなので `true`/`false` は bool として比較される
     # AWS CLI v2のクライアントサイド自動ページネーションにより全件取得される
     RUNNING_COUNT=$(aws rds describe-db-instances --region "${REGION}" \
-      --query "DBInstances[?DBInstanceClass==\`${DB_INSTANCE_CLASS}\` && Engine==\`${SEARCH_ENGINE}\` && MultiAZ==\`${MULTI_AZ_BOOL}\` && DBInstanceStatus==\`available\`] | length(@)" \
+      --query "DBInstances[?DBInstanceClass==\`${DB_INSTANCE_CLASS}\` && Engine==\`${SEARCH_ENGINE}\` && MultiAZ==\`${MULTI_AZ_BOOL}\` && DBInstanceStatus==\`available\`${LICENSE_FILTER}] | length(@)" \
       --output text 2>&1) || {
       echo -e "  ${YELLOW}⚠ 稼働インスタンス数の取得に失敗しました${NC}"
       RUNNING_COUNT="-"
+      INVENTORY_FAIL_COUNT=$((INVENTORY_FAIL_COUNT + 1))
     }
   fi
 
@@ -337,6 +378,7 @@ echo -e "${CYAN}検証結果${NC}"
 echo "  総行数: $TOTAL_LINES (データ: $DATA_LINES, 空白: $BLANK_COUNT, コメント: $COMMENT_COUNT)"
 echo -e "  購入可能: ${GREEN}$READY_COUNT${NC}, スキップ: ${YELLOW}$SKIP_COUNT${NC}"
 [ "$DUP_COUNT" -gt 0 ] && echo -e "  ${YELLOW}重なっている行: ${DUP_COUNT}件（同じ条件の 2 行目以降）${NC}"
+[ "$INVENTORY_FAIL_COUNT" -gt 0 ] && echo -e "  ${YELLOW}稼働数を確認できなかった行: ${INVENTORY_FAIL_COUNT}件（購入数量が稼働数を超えていないかを確かめられていません）${NC}"
 echo ""
 
 for result in "${RESULTS[@]}"; do
@@ -344,7 +386,13 @@ for result in "${RESULTS[@]}"; do
 done
 echo ""
 
-[ "$DRY_RUN" = true ] && echo -e "${CYAN}検証モード: 購入は実行されませんでした${NC}" && exit 0
+if [ "$DRY_RUN" = true ]; then
+  echo -e "${CYAN}検証モード: 購入は実行されませんでした${NC}"
+  # スキップした行、または稼働数を確認できなかった行がある場合は 0 にしない（検証が不完全なため）
+  [ "$SKIP_COUNT" -gt 0 ] && exit 2
+  [ "$INVENTORY_FAIL_COUNT" -gt 0 ] && exit 2
+  exit 0
+fi
 [ "$READY_COUNT" -eq 0 ] && echo -e "${RED}購入可能な項目がありません${NC}" && exit 1
 
 CURRENT_DATE=$(TZ=Asia/Tokyo date '+%m%d')
@@ -354,15 +402,18 @@ if [ "$CURRENT_DATE" != "0401" ] || [ "$CURRENT_HOUR" != "09" ]; then
   echo -e "${YELLOW}⚠ 現在時刻 (JST): $(TZ=Asia/Tokyo date '+%Y/%m/%d %H:%M:%S')${NC}"
   echo -e "${YELLOW}推奨実行時刻: 4/1 09:00:00 - 09:59:59 (JST)${NC}"
   read -t 60 -p "推奨時刻外ですが続行しますか？ (yes/no): " TIME_CONFIRM || true
-  [ "${TIME_CONFIRM:-}" != "yes" ] && echo -e "${CYAN}キャンセルしました${NC}" && exit 0
+  [ "${TIME_CONFIRM:-}" != "yes" ] && echo -e "${CYAN}キャンセルしました（購入していません）${NC}" && exit 5
   echo ""
 fi
 
 if [ "$DUP_COUNT" -gt 0 ]; then
   echo -e "${YELLOW}⚠ 同じ条件で重なっている行が ${DUP_COUNT} 件あります（2 行目以降）。このまま続行すると二重に購入されます${NC}"
 fi
+if [ "$INVENTORY_FAIL_COUNT" -gt 0 ]; then
+  echo -e "${YELLOW}⚠ 稼働数を確認できなかった行が ${INVENTORY_FAIL_COUNT} 件あります。購入数量が稼働数を超えていないかを確かめられていません${NC}"
+fi
 read -t 60 -p "購入を実行しますか？ (yes/no): " FINAL_CONFIRM || true
-[ "${FINAL_CONFIRM:-}" != "yes" ] && echo -e "${CYAN}キャンセルしました${NC}" && exit 0
+[ "${FINAL_CONFIRM:-}" != "yes" ] && echo -e "${CYAN}キャンセルしました（購入していません）${NC}" && exit 5
 
 echo ""
 echo -e "${YELLOW}購入実行中...${NC}"
@@ -371,6 +422,8 @@ echo ""
 SUCCESS_COUNT=0
 FAIL_COUNT=0
 ALREADY_COUNT=0
+NOT_RUN_COUNT=0
+AUTH_ABORT=false
 FAILED_REGIONS=""
 declare -a PURCHASE_DETAILS=()
 
@@ -398,18 +451,28 @@ for purchase_data in "${PURCHASE_QUEUE[@]}"; do
     ALREADY_COUNT=$((ALREADY_COUNT + 1))
     PURCHASE_DETAILS+=("購入済み: $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, $DURATION_TEXT, RI ID: $RI_ID")
   else
-    echo -e "${RED}[行 $LINE_NUM] ✗ 失敗${NC}"
+    ERR_CODE=$(aws_error_code "$PURCHASE_RESULT")
+    echo -e "${RED}[行 $LINE_NUM] ✗ 失敗（${ERR_CODE:-不明なエラー}）${NC}"
     # エラー出力からアカウント固有情報を除去して表示
     echo "$PURCHASE_RESULT" | sed -E 's/[0-9]{12}/[ACCOUNT_ID]/g; s/arn:aws:[^ ]*/[ARN]/g'
     FAIL_COUNT=$((FAIL_COUNT + 1))
     FAILED_REGIONS="$FAILED_REGIONS $REGION"
-    PURCHASE_DETAILS+=("失敗: $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, $DURATION_TEXT, RI ID: $RI_ID")
+    PURCHASE_DETAILS+=("失敗(${ERR_CODE:-unknown}): $REGION, $DB_TYPE, $DB_INSTANCE_CLASS, $ENGINE, x$QUANTITY, $DURATION_TEXT, RI ID: $RI_ID")
+    # 認証・権限のエラーは以降の行でも起きるため、ここで購入をやめる
+    if is_auth_error "${ERR_CODE:-}"; then
+      AUTH_ABORT=true
+      echo -e "${RED}認証・権限のエラーのため、以降の行の購入を中止します${NC}"
+      break
+    fi
   fi
 done
+if [ "$AUTH_ABORT" = true ]; then
+  NOT_RUN_COUNT=$((READY_COUNT - SUCCESS_COUNT - ALREADY_COUNT - FAIL_COUNT))
+fi
 
 echo ""
 echo -e "${CYAN}購入結果${NC}"
-echo -e "  成功: ${GREEN}$SUCCESS_COUNT${NC}, 購入済み: ${YELLOW}$ALREADY_COUNT${NC}, 失敗: ${RED}$FAIL_COUNT${NC}"
+echo -e "  成功: ${GREEN}$SUCCESS_COUNT${NC}, 購入済み: ${YELLOW}$ALREADY_COUNT${NC}, 失敗: ${RED}$FAIL_COUNT${NC}, 未実行: $NOT_RUN_COUNT, スキップ: $SKIP_COUNT"
 echo ""
 
 # 応答が返る前に通信が切れた場合などは、購入が成立していても「失敗」と表示される。
@@ -441,7 +504,9 @@ RESULT_FILE="ri_purchase_result_$(TZ=Asia/Tokyo date +%Y%m%d_%H%M%S).txt"
   echo "  成功: ${SUCCESS_COUNT}件"
   echo "  購入済み: ${ALREADY_COUNT}件"
   echo "  失敗: ${FAIL_COUNT}件"
+  echo "  未実行（認証・権限のエラーで中止）: ${NOT_RUN_COUNT}件"
   echo "  スキップ: ${SKIP_COUNT}件"
+  echo "  稼働数を確認できなかった行: ${INVENTORY_FAIL_COUNT}件"
   echo ""
   echo "購入詳細:"
   for detail in "${PURCHASE_DETAILS[@]}"; do echo "  $detail"; done
@@ -458,11 +523,22 @@ chmod 600 "$RESULT_FILE"
 
 echo -e "${GREEN}✓ 結果ファイル: $RESULT_FILE${NC}"
 
-if [ "$SUCCESS_COUNT" -gt 0 ]; then
-  echo -e "${GREEN}✓ Reserved Instance購入が完了しました${NC}"
-elif [ "$ALREADY_COUNT" -gt 0 ] && [ "$FAIL_COUNT" -eq 0 ]; then
-  echo -e "${YELLOW}⊘ すべての行が購入済みでした（新たな購入はありません）${NC}"
-else
-  echo -e "${RED}✗ すべての購入が失敗しました${NC}"
-  exit 1
+# 終了コード: 0 すべて成功・購入済み / 2 一部だけ購入 / 3 すべて失敗 / 4 認証・権限のエラーで中止
+if [ "$AUTH_ABORT" = true ]; then
+  echo -e "${RED}✗ 認証・権限のエラーで購入を中止しました（成功 ${SUCCESS_COUNT}件、未実行 ${NOT_RUN_COUNT}件）${NC}"
+  exit 4
 fi
+if [ "$FAIL_COUNT" -eq 0 ] && [ "$SKIP_COUNT" -eq 0 ]; then
+  if [ "$SUCCESS_COUNT" -gt 0 ]; then
+    echo -e "${GREEN}✓ Reserved Instance購入が完了しました${NC}"
+  else
+    echo -e "${YELLOW}⊘ すべての行が購入済みでした（新たな購入はありません）${NC}"
+  fi
+  exit 0
+fi
+if [ $((SUCCESS_COUNT + ALREADY_COUNT)) -gt 0 ]; then
+  echo -e "${YELLOW}⚠ 一部の行だけ購入しました（失敗 ${FAIL_COUNT}件、スキップ ${SKIP_COUNT}件）。結果ファイルを確認してください${NC}"
+  exit 2
+fi
+echo -e "${RED}✗ すべての購入が失敗しました${NC}"
+exit 3

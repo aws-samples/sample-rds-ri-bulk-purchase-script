@@ -1,0 +1,42 @@
+#!/bin/bash
+# 試験用の偽の aws コマンド（本物の AWS には接続しない）。呼び出しは FAKE_LOG に記録する。
+# 環境変数:
+#   FAKE_PRICE       normal / null_recurring / nonhourly / upfront_nonzero / wrong_type
+#   FAKE_INV_FAIL    1 なら describe-db-instances が失敗する
+#   FAKE_PURCHASE    購入の呼び出しごとの結果をカンマ区切りで（ok / exists / deny / fail）
+LOG="${FAKE_LOG:?FAKE_LOG is required}"
+echo "$*" >> "$LOG"
+args="$*"
+opt() { echo "$args" | sed -nE "s/.*--$1 ([^ ]+( Upfront)?).*/\1/p"; }
+case "$args" in
+  "sts get-caller-identity"*)
+    echo "111122223333"; exit 0;;
+  *"describe-reserved-db-instances-offerings"*)
+    pd=$(opt product-description); cls=$(opt db-instance-class); dur=$(opt duration)
+    ot="No Upfront"
+    maz=false; echo "$args" | grep -q -- ' --multi-az' && maz=true
+    rc='[{"RecurringChargeAmount":0.1,"RecurringChargeFrequency":"Hourly"}]'; fp=0.0
+    case "${FAKE_PRICE:-normal}" in
+      null_recurring) rc='[]';;
+      nonhourly) rc='[{"RecurringChargeAmount":0.1,"RecurringChargeFrequency":"Monthly"}]';;
+      upfront_nonzero) fp=100.0;;
+      wrong_type) ot="All Upfront";;
+    esac
+    row() { echo "[\"off-$1\",$fp,$rc,\"USD\",\"$2\",\"$ot\",\"$cls\",$maz,$dur]"; }
+    if [ "$pd" = "oracle-se2" ]; then echo "[$(row li 'oracle-se2(li)'),$(row byol 'oracle-se2 (byol)')]"; else echo "[$(row "$pd" "$pd")]"; fi
+    exit 0;;
+  *"describe-db-instances"*)
+    [ -n "${FAKE_INV_FAIL:-}" ] && { echo "An error occurred (Throttling) when calling the DescribeDBInstances operation: Rate exceeded" >&2; exit 254; }
+    echo "5"; exit 0;;
+  *"purchase-reserved-db-instances-offering"*)
+    n=$(grep -c purchase-reserved "$LOG")
+    mode=$(echo "${FAKE_PURCHASE:-ok}" | cut -d, -f"$n"); mode=${mode:-ok}
+    id=$(opt reserved-db-instance-id)
+    case "$mode" in
+      ok) echo "{\"ReservedDBInstance\":{\"ReservedDBInstanceId\":\"$id\"}}"; exit 0;;
+      exists) echo "An error occurred (ReservedDBInstanceAlreadyExists) when calling the PurchaseReservedDBInstancesOffering operation: exists" >&2; exit 254;;
+      deny) echo "An error occurred (AccessDenied) when calling the PurchaseReservedDBInstancesOffering operation: not authorized" >&2; exit 254;;
+      *) echo "An error occurred (InternalFailure) when calling the PurchaseReservedDBInstancesOffering operation: boom" >&2; exit 254;;
+    esac;;
+esac
+echo "unexpected call: $args" >&2; exit 2

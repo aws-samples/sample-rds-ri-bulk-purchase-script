@@ -1,4 +1,4 @@
-#Aurora Multi-reagion
+#Aurora Multi-region
 ap-northeast-1,Aurora,db.r5.large,aurora-mysql,no,2,1,No Upfront
 ap-northeast-1,Aurora,db.r5.large,aurora-mysql,yes,2,1,No Upfront
 ap-northeast-1,Aurora,db.r5.large,aurora-mysql,,2,1,No Upfront
