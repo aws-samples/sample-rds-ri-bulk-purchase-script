@@ -207,6 +207,7 @@ aws rds describe-reserved-db-instances-offerings --region ap-northeast-1 --max-r
 |---|---|
 | `rds:DescribeReservedDBInstancesOfferings` | Offering の検索 |
 | `rds:DescribeDBInstances` | 稼働インスタンス数の確認 |
+| `rds:DescribeReservedDBInstances` | 中断後や再実行前に、購入済みの RI を手動で確認（スクリプトは呼び出しません） |
 | `rds:PurchaseReservedDBInstancesOffering` | 購入（`--purchase` のときだけ） |
 | `sts:GetCallerIdentity` | アカウント ID の表示（IAM のポリシーで許可しなくても呼べます） |
 
@@ -221,7 +222,8 @@ aws rds describe-reserved-db-instances-offerings --region ap-northeast-1 --max-r
       "Effect": "Allow",
       "Action": [
         "rds:DescribeReservedDBInstancesOfferings",
-        "rds:DescribeDBInstances"
+        "rds:DescribeDBInstances",
+        "rds:DescribeReservedDBInstances"
       ],
       "Resource": "*",
       "Condition": { "StringEquals": { "aws:RequestedRegion": ["ap-northeast-1", "ap-northeast-3"] } }
